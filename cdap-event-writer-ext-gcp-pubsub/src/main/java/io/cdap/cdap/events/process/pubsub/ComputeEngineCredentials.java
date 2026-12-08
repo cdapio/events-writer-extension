@@ -33,8 +33,11 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
+import java.util.Collections;
 import java.util.Date;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 import javax.annotation.Nullable;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
@@ -67,9 +70,12 @@ public final class ComputeEngineCredentials extends GoogleCredentials {
   private static final int MAX_WAIT_TIME_MILLISECOND = 10000;
   private static final SecureRandom SECURE_RANDOM = new SecureRandom();
   private final String endPoint;
+  private final Supplier<Map<String, String>> authHeadersSupplier;
 
-  private ComputeEngineCredentials(@Nullable String endPoint) {
+  private ComputeEngineCredentials(@Nullable String endPoint,
+                                   Supplier<Map<String, String>> authHeadersSupplier) {
     this.endPoint = endPoint;
+    this.authHeadersSupplier = authHeadersSupplier;
   }
 
   /**
@@ -81,12 +87,27 @@ public final class ComputeEngineCredentials extends GoogleCredentials {
    * @return ComputeEngineCredentials
    */
   public static ComputeEngineCredentials getOrCreate(@Nullable String endpoint) throws IOException {
+    return getOrCreate(endpoint, Collections::emptyMap);
+  }
+
+  /**
+   * Returns a cached or newly created {@link ComputeEngineCredentials} for {@code endpoint},
+   * attaching HTTP headers from {@code authHeadersSupplier} on each remote token request.
+   *
+   * @param endpoint endpoint for fetching the token from; a null endpoint fetches locally
+   * @param authHeadersSupplier supplier of HTTP headers attached to each remote token request
+   * @return ComputeEngineCredentials
+   */
+  public static ComputeEngineCredentials getOrCreate(
+      @Nullable String endpoint, @Nullable Supplier<Map<String, String>> authHeadersSupplier) throws IOException {
     String key = endpoint != null ? endpoint : LOCAL_COMPUTE_ENGINE_CREDENTIALS;
     LOG.debug("Using token endpoint {}.", key);
+    Supplier<Map<String, String>> effectiveSupplier =
+        authHeadersSupplier != null ? authHeadersSupplier : Collections::emptyMap;
     if (!cachedComputeEngineCredentials.containsKey(key)) {
       synchronized (cachedComputeEngineCredentials) {
         if (!cachedComputeEngineCredentials.containsKey(key)) {
-          ComputeEngineCredentials credentials = new ComputeEngineCredentials(endpoint);
+          ComputeEngineCredentials credentials = new ComputeEngineCredentials(endpoint, effectiveSupplier);
           credentials.refresh();
           cachedComputeEngineCredentials.put(key, credentials);
         }
@@ -139,6 +160,14 @@ public final class ComputeEngineCredentials extends GoogleCredentials {
     if (connection instanceof HttpsURLConnection) {
       // TODO (CDAP-18047) enable ssl verification
       disableVerifySSL(((HttpsURLConnection) connection));
+    }
+    Map<String, String> authHeaders = authHeadersSupplier.get();
+    if (authHeaders != null) {
+      for (Map.Entry<String, String> entry : authHeaders.entrySet()) {
+        if (entry.getKey() != null && entry.getValue() != null) {
+          connection.setRequestProperty(entry.getKey(), entry.getValue());
+        }
+      }
     }
     connection.connect();
     try (Reader reader = new InputStreamReader(connection.getInputStream(),
