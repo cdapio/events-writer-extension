@@ -44,9 +44,7 @@ import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.util.Collection;
 import java.util.Iterator;
-import java.util.Map;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
 /**
@@ -91,8 +89,7 @@ public class PubSubEventWriter implements EventWriter {
 
     try {
       Publisher.Builder publisherBuilder = Publisher.newBuilder(topicName);
-      publisherBuilder = setCredentials(
-          publisherBuilder, tokenEndPoint, eventWriterContext::getTokenEndpointAuthHeaders);
+      publisherBuilder = setCredentials(publisherBuilder, tokenEndPoint);
       String proxyHost = eventWriterContext.getProperties().get(CONFIG_PROXY_HOST);
       String proxyPort = eventWriterContext.getProperties().get(CONFIG_PROXY_PORT);
       // This means to configure the proxy if it comes from the CDAP configuration
@@ -106,9 +103,7 @@ public class PubSubEventWriter implements EventWriter {
     }
   }
 
-  private Publisher.Builder setCredentials(
-      Publisher.Builder publishBuilder, String tokenEndPoint,
-      Supplier<Map<String, String>> tokenAuthHeadersSupplier) throws IOException {
+  private Publisher.Builder setCredentials(Publisher.Builder publishBuilder, String tokenEndPoint) throws IOException {
     // Use SA if present
     if (this.serviceAccountPath != null) {
       LOG.debug("Using provided service account path for fetching credentials.");
@@ -118,8 +113,7 @@ public class PubSubEventWriter implements EventWriter {
     }
 
     // Use token end point for token
-    return publishBuilder.setCredentialsProvider(
-        () -> ComputeEngineCredentials.getOrCreate(tokenEndPoint, tokenAuthHeadersSupplier));
+    return publishBuilder.setCredentialsProvider(() -> ComputeEngineCredentials.getOrCreate(tokenEndPoint));
   }
 
   /**
