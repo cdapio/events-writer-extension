@@ -68,6 +68,8 @@ public final class ComputeEngineCredentials extends GoogleCredentials {
   private static final int NUMBER_OF_RETRIES = 20;
   private static final int MIN_WAIT_TIME_MILLISECOND = 500;
   private static final int MAX_WAIT_TIME_MILLISECOND = 10000;
+  private static final int CONNECT_TIMEOUT_MILLISECOND = 10000;
+  private static final int READ_TIMEOUT_MILLISECOND = 10000;
   private static final SecureRandom SECURE_RANDOM = new SecureRandom();
   private final String endPoint;
   private final Supplier<Map<String, String>> authHeadersSupplier;
@@ -157,6 +159,8 @@ public final class ComputeEngineCredentials extends GoogleCredentials {
   private AccessToken getAccessTokenRemotely(String endPoint) throws IOException {
     URL url = new URL(endPoint);
     HttpURLConnection connection = (HttpURLConnection) url.openConnection();
+    connection.setConnectTimeout(CONNECT_TIMEOUT_MILLISECOND);
+    connection.setReadTimeout(READ_TIMEOUT_MILLISECOND);
     if (connection instanceof HttpsURLConnection) {
       // TODO (CDAP-18047) enable ssl verification
       disableVerifySSL(((HttpsURLConnection) connection));
