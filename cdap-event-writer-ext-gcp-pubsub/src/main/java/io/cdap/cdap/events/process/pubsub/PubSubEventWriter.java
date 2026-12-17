@@ -45,6 +45,10 @@ import java.net.SocketAddress;
 import java.util.Collection;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
@@ -66,21 +70,151 @@ public class PubSubEventWriter implements EventWriter {
   private static final String CONFIG_PROXY_PORT = "proxyPort";
 
   private static final String CONFIG_WRITER_ID = "pub-sub-event-writer";
+  private static final long DEFAULT_INIT_RETRY_COOLDOWN_NANOS = TimeUnit.SECONDS.toNanos(30);
+
+  private final Object initLock = new Object();
+  private final long initRetryCooldownNanos;
+  @Nullable
+  private final Executor externalInitExecutor;
 
   @Nullable
-  private Publisher publisher;
+  private volatile Publisher publisher;
+  @Nullable
+  private volatile EventWriterContext eventWriterContext;
+  private volatile boolean closed;
+  private boolean initializing;
+  private long lastInitFailureNanos;
+  @Nullable
+  private ExecutorService ownedInitExecutor;
   @Nullable
   private String serviceAccountPath;
 
   public PubSubEventWriter() {
+    this(DEFAULT_INIT_RETRY_COOLDOWN_NANOS, null);
+  }
+
+  PubSubEventWriter(long initRetryCooldownNanos) {
+    this(initRetryCooldownNanos, null);
+  }
+
+  PubSubEventWriter(long initRetryCooldownNanos, @Nullable Executor initExecutor) {
+    this.initRetryCooldownNanos = initRetryCooldownNanos;
+    this.externalInitExecutor = initExecutor;
   }
 
   @Override
   public void initialize(EventWriterContext eventWriterContext) {
-    if (getPublisher() != null) {
-      LOG.warn("Publisher is already initialized");
+    synchronized (initLock) {
+      if (getPublisher() != null) {
+        LOG.warn("Publisher is already initialized");
+        return;
+      }
+      this.eventWriterContext = eventWriterContext;
+      this.closed = false;
+      this.lastInitFailureNanos = 0L;
+    }
+    EventWriterContext context = tryReserveInitContext();
+    if (context != null) {
+      runInitialization(context);
+    }
+  }
+
+  @Nullable
+  private EventWriterContext tryReserveInitContext() {
+    if (getPublisher() != null || closed) {
+      return null;
+    }
+    synchronized (initLock) {
+      if (getPublisher() != null || closed || initializing) {
+        return null;
+      }
+      if (lastInitFailureNanos != 0L
+          && (System.nanoTime() - lastInitFailureNanos) < initRetryCooldownNanos) {
+        return null;
+      }
+      EventWriterContext context = this.eventWriterContext;
+      if (context == null) {
+        return null;
+      }
+      this.initializing = true;
+      return context;
+    }
+  }
+
+  private void scheduleAsyncInitialize() {
+    EventWriterContext context = tryReserveInitContext();
+    if (context == null) {
       return;
     }
+    Executor executor = getOrCreateInitExecutor();
+    if (executor == null) {
+      synchronized (initLock) {
+        this.initializing = false;
+      }
+      return;
+    }
+    try {
+      executor.execute(() -> runInitialization(context));
+    } catch (RejectedExecutionException e) {
+      synchronized (initLock) {
+        this.initializing = false;
+      }
+      LOG.debug("Skipping async Pub/Sub publisher initialization because executor is shut down", e);
+    }
+  }
+
+  @Nullable
+  private Executor getOrCreateInitExecutor() {
+    if (externalInitExecutor != null) {
+      return externalInitExecutor;
+    }
+    synchronized (initLock) {
+      if (closed) {
+        return null;
+      }
+      if (ownedInitExecutor == null) {
+        ownedInitExecutor = Executors.newSingleThreadExecutor(runnable -> {
+          Thread thread = new Thread(runnable, "pubsub-event-writer-init");
+          thread.setDaemon(true);
+          return thread;
+        });
+      }
+      return ownedInitExecutor;
+    }
+  }
+
+  private void runInitialization(EventWriterContext context) {
+    Publisher created = null;
+    boolean shutdownCreated = false;
+    try {
+      created = createPublisher(context);
+      LOG.info("Publisher created successfully");
+    } catch (Exception e) {
+      LOG.error("Error creating pubsub events.publisher.", e);
+    } finally {
+      synchronized (initLock) {
+        this.initializing = false;
+        if (created != null) {
+          if (this.closed) {
+            shutdownCreated = true;
+          } else {
+            this.publisher = created;
+            this.lastInitFailureNanos = 0L;
+          }
+        } else {
+          this.lastInitFailureNanos = System.nanoTime();
+        }
+      }
+      if (shutdownCreated) {
+        shutdownPublisher(created);
+      }
+    }
+  }
+
+  /**
+   * Builds a {@link Publisher} from the given {@link EventWriterContext}.
+   */
+  protected Publisher createPublisher(EventWriterContext eventWriterContext) throws IOException {
     String projectId = eventWriterContext.getProperties().get(CONFIG_PROJECT);
     String topicId = eventWriterContext.getProperties().get(CONFIG_TOPIC);
     serviceAccountPath = eventWriterContext.getProperties().get(CONFIG_SA_PATH);
@@ -89,21 +223,16 @@ public class PubSubEventWriter implements EventWriter {
 
     TopicName topicName = TopicName.of(projectId, topicId);
 
-    try {
-      Publisher.Builder publisherBuilder = Publisher.newBuilder(topicName);
-      publisherBuilder = setCredentials(
-          publisherBuilder, tokenEndPoint, eventWriterContext::getTokenEndpointAuthHeaders);
-      String proxyHost = eventWriterContext.getProperties().get(CONFIG_PROXY_HOST);
-      String proxyPort = eventWriterContext.getProperties().get(CONFIG_PROXY_PORT);
-      // This means to configure the proxy if it comes from the CDAP configuration
-      if (proxyHost != null && proxyPort != null) {
-        configureChannelProxy(publisherBuilder, proxyHost, proxyPort);
-      }
-      this.publisher = publisherBuilder.build();
-      LOG.info("Publisher created successfully");
-    } catch (IOException e) {
-      LOG.error("Error creating pubsub events.publisher.", e);
+    Publisher.Builder publisherBuilder = Publisher.newBuilder(topicName);
+    publisherBuilder = setCredentials(
+        publisherBuilder, tokenEndPoint, eventWriterContext::getTokenEndpointAuthHeaders);
+    String proxyHost = eventWriterContext.getProperties().get(CONFIG_PROXY_HOST);
+    String proxyPort = eventWriterContext.getProperties().get(CONFIG_PROXY_PORT);
+    // This means to configure the proxy if it comes from the CDAP configuration
+    if (proxyHost != null && proxyPort != null) {
+      configureChannelProxy(publisherBuilder, proxyHost, proxyPort);
     }
+    return publisherBuilder.build();
   }
 
   private Publisher.Builder setCredentials(
@@ -174,7 +303,9 @@ public class PubSubEventWriter implements EventWriter {
 
   @Override
   public void write(Collection events) {
-    if (getPublisher() == null) {
+    Publisher activePublisher = getPublisher();
+    if (activePublisher == null) {
+      scheduleAsyncInitialize();
       LOG.warn("Publisher is not initialized, events will not be published.");
       return;
     }
@@ -184,7 +315,7 @@ public class PubSubEventWriter implements EventWriter {
       String stringEvent = GSON.toJson(iterator.next());
       ByteString data = ByteString.copyFromUtf8(stringEvent);
       PubsubMessage pubsubMessage = PubsubMessage.newBuilder().setData(data).build();
-      ApiFuture<String> future = getPublisher().publish(pubsubMessage);
+      ApiFuture<String> future = activePublisher.publish(pubsubMessage);
       ApiFutures.addCallback(
         future,
         new ApiFutureCallback<String>() {
@@ -210,13 +341,30 @@ public class PubSubEventWriter implements EventWriter {
 
   @Override
   public void close() {
-    if (getPublisher() == null) {
+    this.closed = true;
+    Publisher activePublisher;
+    ExecutorService executorToShutdown;
+    synchronized (initLock) {
+      activePublisher = getPublisher();
+      this.publisher = null;
+      executorToShutdown = this.ownedInitExecutor;
+      this.ownedInitExecutor = null;
+    }
+    if (executorToShutdown != null) {
+      executorToShutdown.shutdownNow();
+    }
+    if (activePublisher == null) {
       return;
     }
-    getPublisher().shutdown();
+    shutdownPublisher(activePublisher);
+  }
+
+  private void shutdownPublisher(Publisher publisherToShutdown) {
+    publisherToShutdown.shutdown();
     try {
-      getPublisher().awaitTermination(15, TimeUnit.SECONDS);
+      publisherToShutdown.awaitTermination(15, TimeUnit.SECONDS);
     } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
       LOG.error("Error while attempting to shutdown publisher", e);
     }
   }
