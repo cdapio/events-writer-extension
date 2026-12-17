@@ -21,19 +21,27 @@ import com.google.cloud.pubsub.v1.Publisher;
 import com.google.gson.Gson;
 import com.google.protobuf.ByteString;
 import com.google.pubsub.v1.PubsubMessage;
+import com.sun.net.httpserver.HttpServer;
 import io.cdap.cdap.spi.events.Event;
 import io.cdap.cdap.spi.events.EventType;
 import io.cdap.cdap.spi.events.EventWriterContext;
+import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.Mockito;
 import org.mockito.junit.MockitoJUnitRunner;
 
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 
 import static org.mockito.ArgumentMatchers.any;
@@ -180,5 +188,59 @@ public class PubSubEventWriterTest {
 
     eventWriter.close();
     Mockito.verify(mockedPublisher).awaitTermination(15, TimeUnit.SECONDS);
+  }
+
+  @Test
+  public void testInitializeForwardsTokenEndpointAuthHeaders() throws Exception {
+    List<String> observedTokens = new CopyOnWriteArrayList<>();
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext("/v3Internal/worker/token", exchange -> {
+      String tokenHeader = exchange.getRequestHeaders().getFirst("X-CDAP-Worker-Client-Token");
+      if (!"CDAP-Internal events-dispatch-token".equals(tokenHeader)) {
+        byte[] forbidden = "forbidden".getBytes(StandardCharsets.UTF_8);
+        exchange.sendResponseHeaders(403, forbidden.length);
+        try (OutputStream os = exchange.getResponseBody()) {
+          os.write(forbidden);
+        }
+        return;
+      }
+      observedTokens.add(tokenHeader);
+      byte[] body = "{\"access_token\":\"events-sa-token\",\"expires_in\":3600}"
+          .getBytes(StandardCharsets.UTF_8);
+      exchange.sendResponseHeaders(200, body.length);
+      try (OutputStream os = exchange.getResponseBody()) {
+        os.write(body);
+      }
+    });
+    server.start();
+    PubSubEventWriter eventWriter = new PubSubEventWriter();
+    try {
+      String endpoint = "http://127.0.0.1:" + server.getAddress().getPort()
+          + "/v3Internal/worker/token";
+      Map<String, String> properties = new HashMap<>();
+      properties.put(PROJECT, "testproject");
+      properties.put(TOPIC, "test-topic");
+      properties.put("token.endpoint", endpoint);
+      EventWriterContext context = new EventWriterContext() {
+        @Override
+        public Map<String, String> getProperties() {
+          return properties;
+        }
+
+        @Override
+        public Map<String, String> getTokenEndpointAuthHeaders() {
+          return Collections.singletonMap(
+              "X-CDAP-Worker-Client-Token", "CDAP-Internal events-dispatch-token");
+        }
+      };
+
+      eventWriter.initialize(context);
+      Assert.assertNotNull(eventWriter.getPublisher());
+      Assert.assertEquals(
+          Collections.singletonList("CDAP-Internal events-dispatch-token"), observedTokens);
+    } finally {
+      eventWriter.close();
+      server.stop(0);
+    }
   }
 }
