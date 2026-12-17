@@ -32,6 +32,7 @@ import org.junit.runner.RunWith;
 import org.mockito.Mockito;
 import org.mockito.junit.MockitoJUnitRunner;
 
+import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
@@ -42,7 +43,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.when;
@@ -242,5 +245,184 @@ public class PubSubEventWriterTest {
       eventWriter.close();
       server.stop(0);
     }
+  }
+
+  @Test
+  public void testWriteRetriesInitializationAfterStartupFailure() throws Exception {
+    Publisher mockedPublisher = Mockito.mock(Publisher.class);
+    when(mockedPublisher.publish(any())).thenReturn(ApiFutures.immediateFuture("msg-1"));
+    AtomicInteger attempts = new AtomicInteger();
+    CountDownLatch asyncInitDone = new CountDownLatch(1);
+
+    PubSubEventWriter eventWriter = new PubSubEventWriter(0L) {
+      @Override
+      protected Publisher createPublisher(EventWriterContext context) throws IOException {
+        if (attempts.incrementAndGet() == 1) {
+          throw new IOException("Task worker not reachable during startup");
+        }
+        asyncInitDone.countDown();
+        return mockedPublisher;
+      }
+    };
+
+    try {
+      EventWriterContext context = () -> mockedProperties;
+      eventWriter.initialize(context);
+      Assert.assertNull(eventWriter.getPublisher());
+      Assert.assertEquals(1, attempts.get());
+
+      Event mockedEvent = createTestEvent("retry-init-test");
+
+      // First write() schedules async initialization off the caller thread without blocking
+      eventWriter.write(Collections.singletonList(mockedEvent));
+      Assert.assertTrue(asyncInitDone.await(5, TimeUnit.SECONDS));
+
+      // Wait briefly for the publisher reference to be published after createPublisher returns
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      while (eventWriter.getPublisher() == null && System.nanoTime() < deadline) {
+        Thread.sleep(10);
+      }
+      Assert.assertSame(mockedPublisher, eventWriter.getPublisher());
+      Assert.assertEquals(2, attempts.get());
+
+      // Subsequent write() publishes with the initialized publisher
+      eventWriter.write(Collections.singletonList(mockedEvent));
+      Mockito.verify(mockedPublisher).publish(any());
+
+      // After close(), write() must not re-initialize the publisher.
+      eventWriter.close();
+      eventWriter.write(Collections.singletonList(mockedEvent));
+      Assert.assertNull(eventWriter.getPublisher());
+      Assert.assertEquals(2, attempts.get());
+    } finally {
+      eventWriter.close();
+    }
+  }
+
+  @Test
+  public void testWriteRespectsRetryCooldown() {
+    AtomicInteger attempts = new AtomicInteger();
+    PubSubEventWriter eventWriter =
+        new PubSubEventWriter(TimeUnit.MINUTES.toNanos(1), Runnable::run) {
+          @Override
+          protected Publisher createPublisher(EventWriterContext context) throws IOException {
+            attempts.incrementAndGet();
+            throw new IOException("Task worker unavailable");
+          }
+        };
+
+    eventWriter.initialize(() -> mockedProperties);
+    Assert.assertEquals(1, attempts.get());
+
+    eventWriter.write(Collections.singletonList(createTestEvent("cooldown-1")));
+    eventWriter.write(Collections.singletonList(createTestEvent("cooldown-2")));
+    Assert.assertEquals(1, attempts.get());
+    Assert.assertNull(eventWriter.getPublisher());
+  }
+
+  @Test
+  public void testWriteHandlesRuntimeExceptionDuringInit() {
+    AtomicInteger attempts = new AtomicInteger();
+    PubSubEventWriter eventWriter = new PubSubEventWriter(0L, Runnable::run) {
+      @Override
+      protected Publisher createPublisher(EventWriterContext context) {
+        attempts.incrementAndGet();
+        throw new IllegalArgumentException("Invalid topic configuration");
+      }
+    };
+
+    eventWriter.initialize(() -> mockedProperties);
+    eventWriter.write(Collections.singletonList(createTestEvent("runtime-ex")));
+    Assert.assertEquals(2, attempts.get());
+    Assert.assertNull(eventWriter.getPublisher());
+  }
+
+  @Test
+  public void testErrorDuringInitResetsInitializingFlag() {
+    Publisher mockedPublisher = Mockito.mock(Publisher.class);
+    AtomicInteger attempts = new AtomicInteger();
+    PubSubEventWriter eventWriter = new PubSubEventWriter(0L, Runnable::run) {
+      @Override
+      protected Publisher createPublisher(EventWriterContext context) {
+        if (attempts.incrementAndGet() == 1) {
+          throw new AssertionError("Simulated Error during init");
+        }
+        return mockedPublisher;
+      }
+    };
+
+    try {
+      eventWriter.initialize(() -> mockedProperties);
+      Assert.fail("Expected AssertionError to propagate from initialize()");
+    } catch (AssertionError expected) {
+      // expected
+    }
+    Assert.assertNull(eventWriter.getPublisher());
+
+    // initializing flag must have been reset in finally so a subsequent retry succeeds
+    eventWriter.write(Collections.singletonList(createTestEvent("after-error")));
+    Assert.assertSame(mockedPublisher, eventWriter.getPublisher());
+    Assert.assertEquals(2, attempts.get());
+  }
+
+  @Test
+  public void testCloseDuringConcurrentInitShutsDownCreatedPublisher() throws Exception {
+    Publisher mockedPublisher = Mockito.mock(Publisher.class);
+    CountDownLatch initStarted = new CountDownLatch(1);
+    CountDownLatch allowInitFinish = new CountDownLatch(1);
+
+    PubSubEventWriter eventWriter = new PubSubEventWriter(0L) {
+      @Override
+      protected Publisher createPublisher(EventWriterContext context) {
+        initStarted.countDown();
+        try {
+          allowInitFinish.await(5, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+        return mockedPublisher;
+      }
+    };
+
+    Thread initThread = new Thread(() -> eventWriter.initialize(() -> mockedProperties));
+    initThread.start();
+    Assert.assertTrue(initStarted.await(5, TimeUnit.SECONDS));
+
+    // close() must return immediately without blocking on createPublisher()
+    eventWriter.close();
+    allowInitFinish.countDown();
+    initThread.join(5000);
+
+    Assert.assertNull(eventWriter.getPublisher());
+    Mockito.verify(mockedPublisher).shutdown();
+  }
+
+  private static Event createTestEvent(String details) {
+    return new Event() {
+      @Override
+      public EventType getType() {
+        return EventType.PROGRAM_STATUS;
+      }
+
+      @Override
+      public long getPublishTime() {
+        return 1;
+      }
+
+      @Override
+      public String getVersion() {
+        return "1.0.0";
+      }
+
+      @Override
+      public String getInstanceName() {
+        return "test-instance";
+      }
+
+      @Override
+      public Object getEventDetails() {
+        return details;
+      }
+    };
   }
 }
